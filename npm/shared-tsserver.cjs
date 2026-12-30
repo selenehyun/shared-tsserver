@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 
 const { platform, arch } = process;
 if (!['darwin', 'linux'].includes(platform) || !['arm64', 'x64'].includes(arch)) {
@@ -17,6 +17,25 @@ const version = require('../package.json').version;
 const root = path.dirname(__dirname);
 const nested = path.join(root, 'node_modules', name);
 const sibling = path.join(path.dirname(root), name);
+/** Where a link leads, nobody may write who cannot write to this installation: from the files up to the first folder that holds both. */
+function checkTarget(...files) {
+  const own = fs.statSync(root);
+  const paths = new Set();
+  for (let at of files) {
+    for (; at !== path.dirname(at) && !root.startsWith(at + path.sep); at = path.dirname(at)) paths.add(at);
+  }
+  const refuse = at => { throw Object.assign(new Error('Untrusted path'), { refused: at }); };
+  for (const at of paths) {
+    const info = fs.lstatSync(at);
+    const sameGroup = own.mode & 0o020 && info.gid === own.gid;
+    if (![0, process.getuid()].includes(info.uid) || info.mode & (sameGroup ? 0o002 : 0o022)) refuse(at);
+  }
+  if (platform === 'darwin') {
+    const rights = execFileSync('/bin/ls', ['-lde', ...paths], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
+    if (/^\s*\d+:.*\ballow\b.*\b(?:write|append|delete|add_file|add_subdirectory|delete_child|writeattr|writeextattr|writesecurity|chown)\b/m.test(rights)) refuse(files[0]);
+  }
+}
+
 let binary;
 try {
   const place = fs.existsSync(nested) ? nested : sibling;
@@ -33,12 +52,13 @@ try {
   if (fs.realpathSync(manifest) !== manifest || fs.realpathSync(binary) !== binary) {
     throw new Error('File outside its package');
   }
+  if (selected !== place) checkTarget(binary, manifest);
   const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   if (metadata.name !== name || metadata.version !== version) {
     throw new Error('Wrong native package');
   }
-} catch {
-  console.error(process.versions.pnp
+} catch (error) {
+  console.error(error.refused ? `shared-tsserver: check the folder and the file before starting it: ${error.refused}` : process.versions.pnp
     ? "shared-tsserver: Yarn Plug'n'Play is not supported. Set nodeLinker: node-modules, or run npm install -g shared-tsserver."
     : `shared-tsserver: reinstall with optional dependencies enabled (${platform}/${arch}).`);
   process.exit(1);

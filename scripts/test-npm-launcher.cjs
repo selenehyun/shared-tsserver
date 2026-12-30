@@ -1,11 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+process.umask(0o022);
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsd-npm-'));
 try {
   const name = `shared-tsserver-${process.platform}-${process.arch}`;
@@ -51,6 +52,50 @@ try {
   native(store, '1.2.3');
   link(path.join(store, name));
   assert.equal(run().stdout, 'launched\n');
+
+  // The link's target must be as closed as the installation.
+  const linked = path.join(store, name);
+  const files = ['bin/shared-tsserver', 'package.json'].map(file => path.join(linked, file));
+  const folders = [path.join(linked, 'bin'), linked, store, path.dirname(store), path.join(temp, 'store')];
+  const refuses = (at) => {
+    const result = run();
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, `shared-tsserver: check the folder and the file before starting it: ${fs.realpathSync(at)}\n`);
+  };
+  const starts = () => assert.equal(run().stdout, 'launched\n');
+  const change = (at, bits, check) => {
+    const { mode } = fs.statSync(at);
+    fs.chmodSync(at, mode | bits);
+    check(at);
+    fs.chmodSync(at, mode);
+  };
+  for (const at of [...folders, ...files]) {
+    change(at, 0o020, refuses);
+    change(at, 0o002, refuses);
+  }
+  // As umask 002 leaves them: the group that can write to the launcher's folder can write to these too.
+  change(main, 0o020, () => {
+    for (const at of [...folders, ...files]) {
+      change(at, 0o020, starts);
+      change(at, 0o002, refuses);
+    }
+    const { gid } = fs.statSync(main);
+    const other = process.getgroups().find(group => group !== gid);
+    if (other !== undefined) {
+      for (const at of [linked, files[0]]) {
+        fs.chownSync(at, process.getuid(), other);
+        change(at, 0o020, refuses);
+        fs.chownSync(at, process.getuid(), gid);
+      }
+    }
+  });
+  if (process.platform === 'darwin') {
+    execFileSync('/bin/chmod', ['+a', 'everyone allow add_file', linked]);
+    refuses(files[0]);
+    execFileSync('/bin/chmod', ['-N', linked]);
+  }
+  starts();
+
   native(store, '1.2.2');
   reject();
   native(store, '1.2.3');

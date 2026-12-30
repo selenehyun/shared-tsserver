@@ -20,10 +20,10 @@ An editor's language server and shared-tsserver solve different problems.
 | | In an editor | In a review |
 | --- | --- | --- |
 | Source | One working tree | Many commits |
-| Does it change? | With every key press | Never |
+| Does it change? | With every key press | A commit never does |
 | Questions | Completion, errors, renames, types and more | What is this, where is it defined, who uses it |
 
-An editor's server is built around change. In a review nothing changes, but there are many versions of the project, and neighbouring commits are almost the same. So the work worth saving is different: reading and parsing the same file again for every commit.
+An editor's server is built around change. A commit does not change, but a review can touch many of them, and neighbouring commits are almost the same. So the work worth saving is different: parsing the same file again for every commit.
 
 That is why there is **one process per user**. Syntax trees are structures in memory that point to each other. Views in one process can use the same tree directly. Separate processes would each have to build their own.
 
@@ -47,15 +47,24 @@ sequenceDiagram
   C->>D: openView (commit, donor)
   D->>V: list the commit's files, compare lockfiles
   D-->>C: viewId
-  C->>V: first hover
-  V->>P: every file of the project
-  P-->>V: known files reused, new ones parsed
-  V->>V: resolve imports, create a checker
-  V-->>C: type
-  C->>V: next hover
-  V-->>C: type, from the same program
+  C->>D: first hover (viewId)
+  D->>V: hover
+  loop for each file, following imports
+    V->>P: get the file
+    P-->>V: reused, or parsed now
+  end
+  V->>V: create a checker
+  V-->>D: answer
+  D-->>C: hover
+  C->>D: next hover (viewId)
+  D->>V: hover
+  V-->>D: answer, from the same program
+  D-->>C: hover
   C->>D: closeView
-  D->>P: release this view's files
+  D->>V: release
+  V->>P: release this view's files
+  Note over C,D: Still connected
+  C->>D: disconnect
   Note over D: No client for 10 minutes: exit
 ```
 
@@ -69,19 +78,19 @@ If the request names no `config`, the language service chooses the project itsel
 
 **4. Next hover.** The program is ready, and the checker remembers types it has already worked out. TypeScript drops a checker that has been idle for 30 seconds. The hover after that creates a new checker for the same program, without loading the project again.
 
-**5. Close.** `closeView` releases the view's program, donor and file tree. Closing the connection closes all of its views. A file leaves the parse cache when the last view that uses it closes. When you step through commits, open the next view and ask it something before you close the previous one. Otherwise there is nothing left to share.
+**5. Close.** `closeView` releases the view's program, donor and file tree. Closing the connection closes all of its views. A file leaves the parse cache when no view uses it any more. When you step through commits, open the next view and ask it something before you close the previous one. Otherwise there is nothing left to share.
 
-**6. Idle exit.** Ten minutes after the last client disconnects, the daemon exits.
+**6. Idle exit.** Ten minutes after the last client disconnects, the daemon exits. Closing views does not start this clock. A connected client keeps the daemon running.
 
-To give a sense of scale, here is one run on the public [Vite](https://github.com/vitejs/vite) repository, with 20 recent commits open and one donor for all of them, on an Apple silicon Mac with 32 GiB:
+To give a sense of scale, here is one run on the public [Vite](https://github.com/vitejs/vite) repository, on an Apple silicon Mac with 32 GiB. It opened 20 recent commits one after another with the same donor, and asked for a hover in each:
 
 | Step | Time |
 | --- | --- |
-| Open a view | about 5 ms (median) |
-| First hover | about 105 ms in the first view, 35 to 95 ms in the others |
-| Later hovers | about 0.1 ms (median) |
+| Open a view | about 5 ms (median of 22) |
+| First hover | about 105 ms in the first view, 36 to 96 ms in the other 19 |
+| Later hovers | about 0.1 ms (median of 160) |
 
-Each number comes from a single run, so treat them as rough. They depend on the project and the machine.
+This was a single run of a build slightly older than 0.1.1 (`fc37498`), so treat the numbers as rough. They depend on the project and the machine.
 
 ## Reading a commit without checking it out
 
@@ -89,20 +98,23 @@ TypeScript reads files through a file system interface. shared-tsserver gives ea
 
 ```mermaid
 flowchart TD
-  ask["Compiler asks for a path"] --> nm{"Is node_modules<br/>in the path?"}
+  ask["Compiler asks for<br/>a project path"] --> nm{"Is node_modules<br/>in the path?"}
   nm -->|no| tree["Look it up in the commit's tree"]
   tree --> blob[("Read the Git object")]
   nm -->|yes| donor["Look it up in the donor"]
-  donor --> link{"Is it a link to a<br/>workspace package?"}
+  donor --> link{"Is it a link?"}
   link -->|no| disk[("Read the installed file")]
-  link -->|yes| tree
+  link -->|yes, follow it| nm
 ```
 
-**Source comes from Git objects.** The server reads `.git/objects` directly, both loose objects and packs, with the [go-git](https://github.com/go-git/go-git) library. It does not run `git`, and it never writes. The donor's own source files are ignored, so uncommitted changes there cannot affect an answer.
+**Source comes from Git objects.** The server reads `.git/objects` directly, both loose objects and packs, with the [go-git](https://github.com/go-git/go-git) library. It does not run `git`, and it never writes to the repository or the donor. The donor's own source files are ignored, so uncommitted changes there cannot affect an answer.
 
-**Packages come from the donor.** Anything under `node_modules` is read from the donor's disk. In a monorepo, `node_modules/@app/ui` is often a link to `packages/ui`. Following it on disk would lead to the donor's version of that package. The server follows such a link back into the commit instead.
+**Packages come from the donor.** Anything under `node_modules` is read from the donor's disk. Some entries there are links, and the server looks at where each one leads:
 
-**Unbuilt workspace packages still resolve.** A package's `exports` may point to `dist/`, which is not committed. When normal resolution fails, the server looks for a workspace package of that name in the commit, and tries its source files, such as `src/index.ts`. This is in [`workspace.go`](../cmd/shared-tsserver/workspace.go).
+- To another place under `node_modules`, as pnpm does: the file still comes from the donor.
+- To an ordinary project folder, as in a monorepo where `node_modules/@app/ui` leads to `packages/ui`: the file comes from the commit. Following the link on disk would give the donor's version of it.
+
+**Workspace packages that are not built.** This is a separate step, for when TypeScript cannot find an import. A package's `exports` may point to `dist/`, which is not committed. The server then looks for a workspace package of that name in the commit and tries the usual source files, such as `src/index.ts`. This is in [`workspace.go`](../cmd/shared-tsserver/workspace.go).
 
 **When the lockfiles differ.** On opening, the server compares the lockfiles at the root of the commit and the donor, byte by byte. It knows those of npm, pnpm, Yarn and Bun.
 
@@ -113,7 +125,7 @@ The comparison is about lockfiles only. The server does not check that the insta
 
 ## What is shared, and what is not
 
-Take two commits that differ only in `src.ts`:
+Take two commits that differ only in `src.ts`, opened with the same donor:
 
 ```mermaid
 flowchart LR
@@ -144,39 +156,41 @@ TypeScript handles a file in stages, and the line between shared and separate fo
 2. **Module resolution** decides which file `import 'x'` means. It depends on the commit's files, its `tsconfig.json` and the donor's packages.
 3. **Checking** works out types. It depends on every file the program can reach.
 
-Stage 1 gives the same result in every view, so it is **shared**. Stages 2 and 3 can give a different result even for an unchanged file: if `src.ts` changes a type, an unchanged file that imports it has different types too. So they are **separate**.
+Stage 1 gives the same result wherever the file and those settings are the same, so it is **shared**. Stages 2 and 3 can give a different result even for an unchanged file: if `src.ts` changes a type, an unchanged file that imports it has different types too. So they are **separate**.
 
-The parse cache is TypeScript's own. All views are given the same one. Its key is the file's path, a hash of its content, its kind (such as TS or TSX), and two settings that decide whether the file counts as a module. Because every view uses the same virtual root, the same path in two commits gives the same key. This works across repositories too. TypeScript's `lib.*.d.ts` files are built into the executable and shared the same way.
+The parse cache is TypeScript's own. All views are given the same one. Its key is the file's path, a hash of its content, its kind (such as TS or TSX), and two settings that decide whether the file counts as a module. Every view uses the same virtual root, so an unchanged file has the same path in each commit, and even in another repository. If the rest of the key matches too, the tree is reused. TypeScript's `lib.*.d.ts` files are built into the executable and shared the same way.
 
-The key holds only a hash. Before the compiler sees a file, the server compares the whole text with the text already known for that hash. If they ever differed, the view would stop answering instead of using the wrong tree. The same step keeps one copy of the text in memory.
+The key holds a hash instead of the content itself. So before the compiler sees a file, the server compares the whole text with the text already known for that hash. If they ever differed, that view would stop answering instead of using the wrong tree. The same step keeps one copy of equal text in memory, whatever its path.
 
 Two more things are shared or kept apart:
 
-- **Git storage** is shared by views of the same repository. If Git has repacked since, a new view gets new storage, and older views keep theirs.
-- **Each `tsconfig.json` named in a request** gets its own program inside its view. One view can hold up to 16.
+- **Git storage** is shared by views of the same repository. If Git has repacked since, a new view gets new storage, and older views keep theirs while they can read from it.
+- **Each `tsconfig.json` named in a request** gets its own program inside its view. One view can load up to 16.
 
 ## Many requests at once
 
 Replies can arrive out of order, so each request has an ID.
 
-- **Two requests run at a time** in the whole daemon, counting `openView`, `hover`, `definition`, `references` and `packageVersion`. A third is not queued. It fails at once with `MEMORY_LIMIT`, and the client should retry shortly. This keeps the number of programs being built, and their memory, small.
-- **One request runs at a time in each view.** If both running requests are for the same view, the second waits.
+- **The daemon takes two requests at a time**, counting `openView`, `hover`, `definition`, `references` and `packageVersion`. A third is not queued. It fails at once with `MEMORY_LIMIT`, and the client should retry shortly. This keeps the number of programs being built, and their memory, small.
+- **One request runs at a time in each view.** If both requests are for the same view, the second waits, and still counts as one of the two.
 - **Cancelling** with `$/cancelRequest` stops a waiting request, or tells TypeScript to stop working on it. A disconnect cancels everything that client asked.
 - **Closing a view in use** is safe. The view disappears at once, and its memory is released when the running request ends.
 
-`references` can return many results. The search runs once, and the daemon keeps the rest of the list while the client asks for pages. A list that nobody continues for a minute expires.
+`references` can return many results. The search runs once, and the daemon keeps the rest of the list while the client asks for pages. After a minute without a new page, the client has to search again.
 
 ## Memory
 
 The daemon has a soft limit of 2,048 MiB. Set `SHARED_TSSERVER_MEMORY_MIB` before starting it to change that; the minimum is 128. The limit covers memory held by the Go runtime, and it is also given to Go's garbage collector.
 
-The daemon checks its memory before and after requests, and once a second. When it is over the limit, it:
+The daemon checks its memory when it opens a view or answers a question, and once a second. When it is over the limit, it:
 
 1. collects garbage and returns free memory to the system,
 2. closes the view that has been idle longest, and repeats while still over the limit,
-3. refuses the request with `MEMORY_LIMIT` if only busy views are left.
+3. refuses the request with `MEMORY_LIMIT` if no idle view is left to close.
 
-A question to a view that was closed this way gets `STOPPED`. The client opens the view again. Nothing is lost, because a view holds only what can be read again.
+If a question itself pushed memory over the limit, and closing the others did not help, its own view is closed too.
+
+A later question to a closed view gets `STOPPED`. The client opens the view again. Nothing is lost, because a view holds only what can be read again.
 
 ## Starting, versions and stopping
 
@@ -194,28 +208,18 @@ If a client connects just as the daemon exits, the connection closes. It retries
 
 The compiler is TypeScript's Go code. shared-tsserver does not translate or reimplement it. It is a small Go program that calls the compiler's internal packages directly.
 
-```mermaid
-flowchart LR
-  pin["upstream.pin<br/>one commit ID"] --> src["TypeScript source<br/>.tooling/upstream"]
-  src --> build["go build"]
-  hook["Resolver hook<br/>two files replaced"] --> build
-  git["go-git with<br/>size limits"] --> build
-  own["cmd/shared-tsserver"] --> build
-  build --> bin["One executable"]
-```
-
-- **The pin.** [`upstream.pin`](../upstream.pin) holds one TypeScript commit. The build script fetches exactly that commit and stops if the source has been edited. Every build uses the same compiler, whatever version your project installs.
+- **The pin.** [`upstream.pin`](../upstream.pin) holds one TypeScript commit. The build script fetches exactly that commit and stops if the compiler source has been edited. Every build uses the same compiler, whatever version your project installs.
 - **Internal packages.** Go lets a package under `internal/` be used only from inside its parent module path. This repository's module is named `github.com/microsoft/TypeScript/tsc/shared-tsserver` for that reason. The name does not mean that it is part of TypeScript.
 - **The resolver hook.** Two TypeScript files get a small change, so that a view can add the workspace lookup described above. Go's `-overlay` option swaps them in during the build, and the downloaded source stays as it was. If TypeScript changes the lines the hook relies on, the build stops.
 - **go-git.** A copy of the library gets limits on object size and on the length of a delta chain.
 
-Using internal packages has a price: they can change at any time. So the pin moves only after TypeScript's own tests give the same results with and without the changes. See [Development](development.md).
+Using internal packages has a price: they can change at any time. So the pin moves only after five of TypeScript's own test suites give the same results with and without our changes. [Development](development.md) has a picture of the build and the details of that check.
 
 ## What it does not do
 
 - **Edits.** There is no completion, error list, rename or unsaved text.
 - **Installing packages.** Without a donor that has `node_modules` at its root, a view does not open. Yarn Plug'n'Play has no such folder.
-- **Packages outside the donor.** Links from `node_modules` are followed only inside the donor folder.
+- **Packages outside the donor.** Packages must be inside the donor folder or the commit.
 - **Noticing a new install.** If the donor's packages change while a view is open, its answers can mix old and new. Open a new view.
 - **Your TypeScript version.** Answers come from the pinned compiler and can differ from what your project's own version says.
 - **Saving anything.** The parse cache is only in memory. A new daemon starts empty.

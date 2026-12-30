@@ -24,3 +24,9 @@ if "$binary" invalid-command >"$tmp/native-error" 2>&1; then exit 1; else native
 test "$forwarded" -eq "$native"
 cmp "$tmp/launcher-error" "$tmp/native-error"
 python3 scripts/socket-check.py "$launcher" "$official" "$binary"
+
+# pnpm links the native package from a store, laid out differently in these two versions.
+for pnpm in 10.34.10 12.31.0; do
+  npm install --prefix "$tmp/pnpm-$pnpm" --ignore-scripts --no-audit --no-fund --silent "pnpm@$pnpm"
+  node scripts/npm-check-registry.cjs "$tmp" sh scripts/pnpm-check.sh "$tmp/pnpm-$pnpm" "$binary"
+done

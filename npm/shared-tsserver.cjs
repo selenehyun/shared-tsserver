@@ -19,21 +19,28 @@ const nested = path.join(root, 'node_modules', name);
 const sibling = path.join(path.dirname(root), name);
 let binary;
 try {
-  const selected = fs.existsSync(nested) ? nested : sibling;
-  if (selected === sibling && path.basename(path.dirname(root)) !== 'node_modules') {
+  const place = fs.existsSync(nested) ? nested : sibling;
+  if (place === sibling && path.basename(path.dirname(root)) !== 'node_modules') {
     throw new Error('No installation directory');
+  }
+  // pnpm links the package from its store. A linked source folder is not an installation.
+  const selected = fs.realpathSync(place);
+  if (!selected.endsWith(path.join(path.sep, 'node_modules', name))) {
+    throw new Error('Package outside its installation');
   }
   const manifest = path.join(selected, 'package.json');
   binary = path.join(selected, 'bin/shared-tsserver');
   if (fs.realpathSync(manifest) !== manifest || fs.realpathSync(binary) !== binary) {
-    throw new Error('Package outside its installation');
+    throw new Error('File outside its package');
   }
   const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   if (metadata.name !== name || metadata.version !== version) {
     throw new Error('Wrong native package');
   }
 } catch {
-  console.error(`shared-tsserver: reinstall with optional dependencies enabled (${platform}/${arch}).`);
+  console.error(process.versions.pnp
+    ? "shared-tsserver: Yarn Plug'n'Play is not supported. Set nodeLinker: node-modules, or run npm install -g shared-tsserver."
+    : `shared-tsserver: reinstall with optional dependencies enabled (${platform}/${arch}).`);
   process.exit(1);
 }
 

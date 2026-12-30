@@ -44,9 +44,9 @@ sequenceDiagram
   participant P as Parse cache
   C->>D: hello
   D-->>C: protocol version
-  C->>D: openView (commit, donor)
+  C->>D: openView (Git directory, commit, donor)
   D->>V: list the commit's files, compare lockfiles
-  D-->>C: viewId
+  D-->>C: viewId, packagesDiffer
   C->>D: first hover (viewId)
   D->>V: hover
   loop for each file, following imports
@@ -61,11 +61,12 @@ sequenceDiagram
   V-->>D: answer, from the same program
   D-->>C: hover
   C->>D: closeView
+  Note over D,V: Running requests finish first
   D->>V: release
   V->>P: release this view's files
   Note over C,D: Still connected
   C->>D: disconnect
-  Note over D: No client for 10 minutes: exit
+  Note over D: No client for about 10 minutes: exit
 ```
 
 **1. Connect.** The client opens `~/.shared-tsserver/run/server.sock` and sends `hello` with the protocol version. If no server answers, the client starts one and tries again. The daemon accepts only connections from its own user.
@@ -78,9 +79,9 @@ If the request names no `config`, the language service chooses the project itsel
 
 **4. Next hover.** The program is ready, and the checker remembers types it has already worked out. TypeScript drops a checker that has been idle for 30 seconds. The hover after that creates a new checker for the same program, without loading the project again.
 
-**5. Close.** `closeView` releases the view's program, donor and file tree. Closing the connection closes all of its views. A file leaves the parse cache when no view uses it any more. When you step through commits, open the next view and ask it something before you close the previous one. Otherwise there is nothing left to share.
+**5. Close.** `closeView` ends the view at once. Its program, donor and file tree are released after any running request has finished. Closing the connection closes all of its views. A file leaves the parse cache when no view uses it any more. When you step through commits, open the next view and ask it something before you close the previous one. Otherwise there is nothing left to share.
 
-**6. Idle exit.** Ten minutes after the last client disconnects, the daemon exits. Closing views does not start this clock. A connected client keeps the daemon running.
+**6. Idle exit.** The daemon exits after about 10 minutes with no client that has completed `hello`. Closing views does not start this clock. A connected client keeps the daemon running.
 
 To give a sense of scale, here is one run on the public [Vite](https://github.com/vitejs/vite) repository, on an Apple silicon Mac with 32 GiB. It opened 20 recent commits one after another with the same donor, and asked for a hover in each:
 
@@ -109,17 +110,18 @@ flowchart TD
 
 **Source comes from Git objects.** The server reads `.git/objects` directly, both loose objects and packs, with the [go-git](https://github.com/go-git/go-git) library. It does not run `git`, and it never writes to the repository or the donor. The donor's own source files are ignored, so uncommitted changes there cannot affect an answer.
 
-**Packages come from the donor.** Anything under `node_modules` is read from the donor's disk. Some entries there are links, and the server looks at where each one leads:
+**Packages come from the donor.** A path under `node_modules` is looked up in the donor first. Some entries there are links, and where a link leads decides where the file comes from:
 
 - To another place under `node_modules`, as pnpm does: the file still comes from the donor.
 - To an ordinary project folder, as in a monorepo where `node_modules/@app/ui` leads to `packages/ui`: the file comes from the commit. Following the link on disk would give the donor's version of it.
 
 **Workspace packages that are not built.** This is a separate step, for when TypeScript cannot find an import. A package's `exports` may point to `dist/`, which is not committed. The server then looks for a workspace package of that name in the commit and tries the usual source files, such as `src/index.ts`. This is in [`workspace.go`](../cmd/shared-tsserver/workspace.go).
 
-**When the lockfiles differ.** On opening, the server compares the lockfiles at the root of the commit and the donor, byte by byte. It knows those of npm, pnpm, Yarn and Bun.
+**When the lockfiles differ.** On opening, the server compares the lockfiles at the root of the commit and the donor, byte by byte. It recognizes those of npm, pnpm, Yarn and Bun.
 
 - If they match, the donor was meant to hold the versions this commit needs.
 - If they differ, `openView` fails with `PACKAGES_DIFFER`. A client can ask again with `allowPackagesDiffer`. The view then opens and the reply says `packagesDiffer: true`, so the client can warn that types from packages may be wrong.
+- If neither side has one, the view opens, and nothing tells which versions were meant.
 
 The comparison is about lockfiles only. The server does not check that the installed files match them.
 
@@ -164,8 +166,8 @@ The key holds a hash instead of the content itself. So before the compiler sees 
 
 Two more things are shared or kept apart:
 
-- **Git storage** is shared by views of the same repository. If Git has repacked since, a new view gets new storage, and older views keep theirs while they can read from it.
-- **Each `tsconfig.json` named in a request** gets its own program inside its view. One view can load up to 16.
+- **Git storage** is shared by views of the same repository, as long as its list of pack files is the same. If Git has repacked since, a new view gets new storage, and older views keep theirs while they can read from it.
+- **Each `tsconfig.json` named in a request** gets its own program inside its view. One view can load up to 16 over its lifetime.
 
 ## Many requests at once
 
@@ -174,7 +176,7 @@ Replies can arrive out of order, so each request has an ID.
 - **The daemon takes two requests at a time**, counting `openView`, `hover`, `definition`, `references` and `packageVersion`. A third is not queued. It fails at once with `MEMORY_LIMIT`, and the client should retry shortly. This keeps the number of programs being built, and their memory, small.
 - **One request runs at a time in each view.** If both requests are for the same view, the second waits, and still counts as one of the two.
 - **Cancelling** with `$/cancelRequest` stops a waiting request, or tells TypeScript to stop working on it. A disconnect cancels everything that client asked.
-- **Closing a view in use** is safe. The view disappears at once, and its memory is released when the running request ends.
+- **Closing a view in use** is safe. The view disappears at once, and what it holds is released after its last running request ends.
 
 `references` can return many results. The search runs once, and the daemon keeps the rest of the list while the client asks for pages. After a minute without a new page, the client has to search again.
 
@@ -185,10 +187,10 @@ The daemon has a soft limit of 2,048 MiB. Set `SHARED_TSSERVER_MEMORY_MIB` befor
 The daemon checks its memory when it opens a view or answers a question, and once a second. When it is over the limit, it:
 
 1. collects garbage and returns free memory to the system,
-2. closes the view that has been idle longest, and repeats while still over the limit,
+2. if that is not enough, closes the view that has been idle longest, and repeats while still over the limit,
 3. refuses the request with `MEMORY_LIMIT` if no idle view is left to close.
 
-If a question itself pushed memory over the limit, and closing the others did not help, its own view is closed too.
+If there is still no room after a `hover`, `definition` or `references` has run, the view it asked is closed too.
 
 A later question to a closed view gets `STOPPED`. The client opens the view again. Nothing is lost, because a view holds only what can be read again.
 
@@ -200,7 +202,7 @@ A later question to a closed view gets `STOPPED`. The client opens the view agai
 
 The reply names the protocol, not the release. After an upgrade, an older daemon that speaks the same protocol keeps answering until it exits.
 
-**Stopping.** The 10 minutes start when the last client disconnects, or when the daemon starts. A connected client keeps the daemon alive even if it asks nothing. A connection that never completes `hello` does not count. No request can stop the daemon, since one client could then stop it for all.
+**Stopping.** The 10 minutes start when the daemon starts, or when the last client that completed `hello` disconnects. Such a client keeps the daemon alive even if it asks nothing. Other connections do not count. No request can stop the daemon, since one client could then stop it for all.
 
 If a client connects just as the daemon exits, the connection closes. It retries the same steps as on a first start.
 
@@ -208,12 +210,12 @@ If a client connects just as the daemon exits, the connection closes. It retries
 
 The compiler is TypeScript's Go code. shared-tsserver does not translate or reimplement it. It is a small Go program that calls the compiler's internal packages directly.
 
-- **The pin.** [`upstream.pin`](../upstream.pin) holds one TypeScript commit. The build script fetches exactly that commit and stops if the compiler source has been edited. Every build uses the same compiler, whatever version your project installs.
+- **The pin.** [`upstream.pin`](../upstream.pin) holds one TypeScript commit. The build script fetches exactly that commit and stops if Git shows an edit in the compiler files it builds from. Every build uses the same compiler, whatever version your project installs.
 - **Internal packages.** Go lets a package under `internal/` be used only from inside its parent module path. This repository's module is named `github.com/microsoft/TypeScript/tsc/shared-tsserver` for that reason. The name does not mean that it is part of TypeScript.
 - **The resolver hook.** Two TypeScript files get a small change, so that a view can add the workspace lookup described above. Go's `-overlay` option swaps them in during the build, and the downloaded source stays as it was. If TypeScript changes the lines the hook relies on, the build stops.
 - **go-git.** A copy of the library gets limits on object size and on the length of a delta chain.
 
-Using internal packages has a price: they can change at any time. So the pin moves only after five of TypeScript's own test suites give the same results with and without our changes. [Development](development.md) has a picture of the build and the details of that check.
+Using internal packages has a price: they can change at any time. So the pin moves only after five of TypeScript's own test suites succeed with and without our changes, and with the same results. [Development](development.md) has a picture of the build and the details of that check.
 
 ## What it does not do
 

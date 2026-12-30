@@ -4,11 +4,11 @@ One local TypeScript language service that answers hover, definition and referen
 
 A *view* is one commit, opened read-only. It borrows installed packages from a *donor*, a checkout where you already ran an install.
 
-<img src="https://raw.githubusercontent.com/selenehyun/shared-tsserver/main/docs/images/overview.svg" width="560" alt="Clients connect to one daemon per user. Inside it, the views of commit A and commit B each have their own types and use one parse cache. Source files come from Git objects, and installed packages come from a donor checkout.">
+<img src="https://raw.githubusercontent.com/selenehyun/shared-tsserver/main/docs/images/overview.svg" width="560" alt="Clients connect to one daemon per user. Inside it, the views of commit A and commit B each have their own types and use one parse cache. Source files come from Git objects, and installed packages come from the donor checkout chosen by each view.">
 
 **Why it exists.** Reviewing code means asking about types in commits you have not checked out. A language server usually works on a checkout. To compare commits, you would switch that checkout back and forth or keep one for each, and parse mostly identical files every time.
 
-**How it works.** A client opens a view for each commit it asks about. All views live in one process, so a file that is the same in two commits is parsed once and used by both. Each view still works out its own types. [Architecture](https://github.com/selenehyun/shared-tsserver/blob/main/docs/architecture.md) follows a request from start to finish.
+**How it works.** A client opens a view for each commit it asks about. All views live in one process, so a file with the same path and content in two commits is parsed once and used by both. Each view still works out its own types. [Architecture](https://github.com/selenehyun/shared-tsserver/blob/main/docs/architecture.md) follows a request from start to finish.
 
 This project is independent of Microsoft. It builds on a pinned commit of the open-source [TypeScript](https://github.com/microsoft/TypeScript) compiler.
 
@@ -158,27 +158,27 @@ shared-tsserver serve
 node hover.mjs
 ```
 
-The server exits by itself 10 minutes after the last client leaves. A real client also starts the server when needed and checks who owns the socket. [Protocol v1](https://github.com/selenehyun/shared-tsserver/blob/main/docs/protocol.md) lists those steps and every method.
+The server exits by itself about 10 minutes after the last client leaves. A real client also starts the server when needed and checks who owns the socket. [Protocol v1](https://github.com/selenehyun/shared-tsserver/blob/main/docs/protocol.md) lists those steps and every method.
 
 ## What is shared
 
-| | Shared by all views | Separate for each view |
+| | Can be shared | Separate for each view |
 | --- | --- | --- |
 | Process | One daemon per user | |
-| Syntax trees | Parsed files, when path, content and parse settings match | Files that differ between commits |
+| Syntax trees | Parsed files, when path, content and parse settings match | Files where these differ |
 | Git | Open object storage, for views of one repository | The commit's file tree |
-| Packages | Parsed declaration files, by the same rule | The donor folder, and module resolution |
+| Packages | Parsed package files, by the same rule | Choice of donor, and module resolution |
 | Types | | Programs and type checkers |
 
-This works across repositories too. A parsed file stays in the cache while a view uses it. [Why the line is drawn there](https://github.com/selenehyun/shared-tsserver/blob/main/docs/architecture.md#what-is-shared-and-what-is-not).
+Parsed files are shared across repositories too, and stay in the cache while a view uses them. [Why the line is drawn there](https://github.com/selenehyun/shared-tsserver/blob/main/docs/architecture.md#what-is-shared-and-what-is-not).
 
 ## Limits
 
 - **Read only.** It answers hover, definition and references. It has no completion, diagnostics or editing.
 - **One compiler version.** The TypeScript version is fixed in the executable. It does not use the `typescript` your project installs.
 - **The donor must be installed.** It needs a real `node_modules` folder at its root, not a link to one. The server compares lockfiles; it cannot tell whether the installed files really match them. Keep the installation unchanged while a view is open.
-- **References cover the projects you name**, up to 16. A search that did not cover them all, or was cut off, says `incomplete`. One search returns at most 25,000 locations.
-- **Two requests are handled at once**, counting opened views and questions. Further ones are refused with `MEMORY_LIMIT` so that the client can retry.
+- **A references search covers up to 16 projects you name** and returns at most 25,000 locations.
+- **Two requests are handled at once**, counting each question and each opening of a view. Further ones are refused with `MEMORY_LIMIT` so that the client can retry.
 - **Memory has a soft limit**, 2,048 MiB by default. Above it, the server closes idle views, starting with the one unused for longest. If that is not enough, the request fails and its own view may close too.
 - **Large Git data is refused:** files over 16 MiB, more than 64 MiB of pack indexes in one object directory, and packed objects with more than 32 objects in their delta chain.
 - **No Windows.** There is no Windows release or supported socket.

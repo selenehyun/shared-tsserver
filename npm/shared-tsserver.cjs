@@ -27,7 +27,7 @@ function checkTarget(...files) {
   const refuse = at => { throw Object.assign(new Error('Untrusted path'), { refused: at }); };
   for (const at of paths) {
     const info = fs.lstatSync(at);
-    const sameGroup = own.mode & 0o020 && info.gid === own.gid;
+    const sameGroup = (own.mode & 0o030) === 0o030 && info.gid === own.gid;
     if (![0, process.getuid()].includes(info.uid) || info.mode & (sameGroup ? 0o002 : 0o022)) refuse(at);
   }
   if (platform === 'darwin') {

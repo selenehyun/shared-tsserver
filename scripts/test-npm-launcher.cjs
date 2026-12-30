@@ -89,6 +89,10 @@ try {
       }
     }
   });
+  // Without search permission the group cannot change what is in the launcher's folder.
+  fs.chmodSync(main, 0o764);
+  for (const at of [linked, files[0]]) change(at, 0o020, refuses);
+  fs.chmodSync(main, 0o755);
   if (process.platform === 'darwin') {
     execFileSync('/bin/chmod', ['+a', 'everyone allow add_file', linked]);
     refuses(files[0]);

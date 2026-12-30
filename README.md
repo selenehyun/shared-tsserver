@@ -1,17 +1,44 @@
 # shared-tsserver
 
-shared-tsserver is a local TypeScript language service for reviewing Git commits. One process per user serves multiple commit views. It reads source from Git objects and uses dependencies already installed in a checkout you select. It shares parsing and binding across views. Each view has its own module resolution and type checker. This project is independent of Microsoft.
+One local TypeScript language service that answers hover, definition and reference questions about many Git commits at once, without checking them out.
+
+```mermaid
+flowchart TB
+  c1[Client] --> d
+  c2[Client] --> d
+  subgraph d [One daemon per user]
+    direction TB
+    va["View: commit A<br/>own module resolution and checker"]
+    vb["View: commit B<br/>own module resolution and checker"]
+    cache[("Parse cache<br/>shared by all views")]
+    va --- cache
+    vb --- cache
+  end
+  d -->|source files| git[(Git objects)]
+  d -->|installed packages| donor["Donor checkout<br/>node_modules"]
+```
+
+**Why it exists.** Reviewing code means asking about types in commits that are not on your disk. A language server normally reads a working tree, so each commit would need its own checkout, its own process and its own parse of mostly identical files.
+
+**How it works.** A client opens a *view* of one commit. The view reads source from Git objects and borrows installed packages from a *donor*, a checkout where you already ran an install. All views live in one process, and a file with the same path and content is parsed once for all of them. [Architecture](docs/architecture.md) follows a request from start to finish.
+
+This project is independent of Microsoft. It builds on a pinned commit of the open-source [TypeScript](https://github.com/microsoft/TypeScript) compiler.
 
 ## Install
 
-Starting with the first release, install with Node.js 22 or later and npm. The package selects a native executable through an optional dependency. Installation runs no scripts.
+You need macOS or Linux on arm64 or x64, and Node.js 22 or later.
 
 ```sh
 npm install -g shared-tsserver
 shared-tsserver version --json
 ```
 
-You can also download the asset for your OS and CPU from the [releases page](https://github.com/selenehyun/shared-tsserver/releases). The four assets cover macOS and Linux on arm64 and x64. Compare the compressed file's byte count and SHA-256 with its entry in the same release's `latest.json`. Then unpack the verified file into a directory on your PATH. This example assumes the downloaded file is `shared-tsserver-darwin-arm64.gz` and `$HOME/.local/bin` is on your PATH.
+The package picks a native executable through an optional dependency and runs no install scripts. With pnpm, use version 0.1.1 or later. Yarn Plug'n'Play is not supported.
+
+<details>
+<summary>Install without npm</summary>
+
+Download the file for your OS and CPU from the [releases page](https://github.com/selenehyun/shared-tsserver/releases). Compare its byte count and SHA-256 with its entry in the same release's `latest.json`. Then unpack it into a directory on your PATH. This example uses `shared-tsserver-darwin-arm64.gz` and `$HOME/.local/bin`.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -20,32 +47,112 @@ gzip -dc shared-tsserver-darwin-arm64.gz > "$tmp" && chmod 755 "$tmp" && mv "$tm
 shared-tsserver version --json
 ```
 
-Verdict can use an installation on PATH. Clients use [protocol v1](docs/protocol.md) and the same per-user Unix socket. They must complete the protocol handshake before reuse. Leave an incompatible process running. The daemon exits after 10 minutes without a client that completed the handshake. If you reach the socket just as it closes, reconnect and let the usual on-demand start retry. Linux runtime verification requires passing the native arm64 and x64 jobs in the Verify and release workflow. Windows has no release asset or supported socket transport.
+The macOS files carry an ad-hoc signature, which is enough when a program unpacks them. A browser download can attach quarantine. Normal Gatekeeper distribution needs a Developer ID signature and [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution), which these files do not have.
 
-The macOS assets carry an ad-hoc signature. That signature validates the executable after programmatic unpacking. A browser download can attach quarantine, and normal Gatekeeper distribution needs a Developer ID signature and [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+</details>
 
-## Behavior and limits
+## Try it
 
-The server uses a pinned TypeScript compiler and supports hover, definitions and paged references. Reference counts depend on the selected project, declaration inclusion and result limit. A search outside its requested project scope may be incomplete. The donor must already have its dependencies installed. Matching lockfiles identify the intended versions; keep the donor's installation stable during a view. Git pack indexes have a 64 MiB total on-disk budget per object directory, and a packed object read can traverse up to 32 objects in a delta chain. The soft Go memory budget defaults to 2,048 MiB. The server evicts inactive views under pressure. A named references request may specify up to 16 projects and return up to 25,000 locations.
+shared-tsserver is made to be used by other programs, such as a review tool. They talk to it in JSON lines over a Unix socket. This example asks for the type of the same name in two commits.
 
-## Develop
+Make a small repository with two commits:
 
-Use Go 1.27.0, Git and Python 3. Run `sh scripts/upstream.sh build` to fetch the pinned TypeScript source and build the local executable. Run `sh scripts/upstream.sh` to compare upstream compiler, project, API, LSP and Fourslash test outcomes. The socket check compares a configured fixture with the official compiler and exercises reconnection and simultaneous starts.
+```sh
+mkdir demo && cd demo
+git init -q && mkdir node_modules
+echo '{ "files": ["src.ts"] }' > tsconfig.json
+echo 'export const port = 8080;' > src.ts
+git add . && git commit -qm 'Use a number'
+echo 'export const port = "8080";' > src.ts
+git commit -qam 'Use a string'
+```
 
-On macOS, `python3 scripts/release.py 0.1.0 dist` builds all four compressed assets and the manifest. The release workflow rebuilds and byte-compares the artifacts, then verifies them on all four native runner platforms. Set up the protected `release` environment and enable immutable releases before pushing a release tag.
+Save this as `hover.mjs` in the same folder:
 
-## First npm release
+```js
+import { execFileSync } from 'node:child_process';
+import net from 'node:net';
+import { homedir } from 'node:os';
+import readline from 'node:readline';
 
-The owner sets up a public GitHub repository and the protected `release` environment. Keep unreviewed commits from creating release tags. On npmjs.com, the owner needs publishing rights for five packages.
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+const socket = net.connect(`${homedir()}/.shared-tsserver/run/server.sock`);
+const replies = readline.createInterface({ input: socket })[Symbol.asyncIterator]();
+let id = 0;
+async function call(method, params) {
+  socket.write(JSON.stringify({ jsonrpc: '2.0', id: String(++id), method, params }) + '\n');
+  const { result, error } = JSON.parse((await replies.next()).value);
+  if (error) throw new Error(JSON.stringify(error));
+  return result;
+}
 
-- `shared-tsserver`
-- `shared-tsserver-darwin-arm64`
-- `shared-tsserver-darwin-x64`
-- `shared-tsserver-linux-arm64`
-- `shared-tsserver-linux-x64`
+await call('hello', { version: 1 });
+for (const rev of ['HEAD~1', 'HEAD']) {
+  const { viewId } = await call('openView', {
+    gitDir: git('rev-parse', '--absolute-git-dir'),
+    commit: git('rev-parse', rev),
+    checkout: process.cwd(), // The donor.
+  });
+  const hover = await call('hover', {
+    viewId, path: 'src.ts', config: 'tsconfig.json', position: { line: 0, character: 13 },
+  });
+  console.log(rev, hover.contents.value);
+}
+socket.end();
+```
 
-A name must exist before its trusted publisher can be configured. For a new name, build a distinct bootstrap version with `scripts/release.py` and stage the five directories produced by `scripts/npm-pack.py` with `npm stage publish --tag bootstrap` from each directory. Use npm 11.15.0 or later and the owner's local session. Review and approve the staged package in **Staged Packages** on npmjs.com with 2FA. Use a temporary dist-tag and leave the first real release version available for the tag workflow. This avoids a direct manual publish of the release version. [Staged publishing](https://docs.npmjs.com/staged-publishing/)
+Start the server in one terminal:
 
-For each package, open **Settings → Trusted publishing** and add **GitHub Actions**. Enter owner `selenehyun`, repository `shared-tsserver`, workflow `release.yml`, and environment `release`. Select `npm publish` under **Allowed actions**. Then create the first release tag from the reviewed public branch. After the first successful trusted publish, the owner can restrict token publishing in package settings. The workflow uses GitHub OIDC and provenance. It needs no npm token. [Trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+```sh
+shared-tsserver serve
+```
 
-[Apache-2.0 license](LICENSE), [TypeScript notices](NOTICE), and [dependency licenses](cmd/shared-tsserver/THIRD_PARTY_NOTICES.txt). The executable also prints dependency notices with `shared-tsserver licenses`.
+Run the client in another:
+
+~~~console
+$ node hover.mjs
+HEAD~1 ```typescript
+const port: 8080
+```
+
+HEAD ```typescript
+const port: "8080"
+```
+
+~~~
+
+The server exits by itself 10 minutes after the last client leaves. A real client also starts the server when needed and checks who owns the socket. [Protocol v1](docs/protocol.md) lists those steps and every method.
+
+## What is shared
+
+| | Shared by all views | Separate for each view |
+| --- | --- | --- |
+| Process | One daemon per user | |
+| Source text and syntax trees | Parsed and bound files, when path, content and parse settings match | Files that differ between commits |
+| Git | Open object storage, for views of one repository | The commit's file tree |
+| Packages | Parsed declaration files, by the same rule | The donor folder, and module resolution |
+| Types | | Programs and type checkers |
+
+A shared file stays in memory while at least one open view uses it. [Why the line is drawn there](docs/architecture.md#what-is-shared-and-what-is-not).
+
+## Limits
+
+- **Read only.** It answers hover, definition and references. It has no completion, diagnostics or editing.
+- **One compiler version.** The TypeScript version is fixed in the executable. It does not use the `typescript` your project installs.
+- **The donor must be installed.** It needs a real `node_modules` folder at its root, not a link to one. The server compares lockfiles; it cannot tell whether the installed files really match them. Keep the installation unchanged while a view is open.
+- **References cover the projects you name**, up to 16. A search that did not cover them all, or was cut off, says `incomplete`. One request returns at most 25,000 locations.
+- **Two requests run at once.** Further ones are refused with `MEMORY_LIMIT` so that the client can retry.
+- **Memory has a soft limit**, 2,048 MiB by default. Above it, the server closes views that have been idle longest.
+- **Large Git data is refused:** files over 16 MiB, more than 64 MiB of pack indexes in one object directory, and packed objects in a delta chain longer than 32.
+- **No Windows.** There is no Windows release or supported socket.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): how it works, and which file to read first
+- [Protocol v1](docs/protocol.md): for writing a client
+- [Development](docs/development.md): building, testing and updating TypeScript
+- [Releasing](docs/releasing.md): for maintainers
+
+## License
+
+[Apache-2.0](LICENSE), with [TypeScript notices](NOTICE) and [dependency licenses](cmd/shared-tsserver/THIRD_PARTY_NOTICES.txt). `shared-tsserver licenses` prints the dependency notices.

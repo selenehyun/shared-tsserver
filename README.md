@@ -6,6 +6,8 @@ A *view* is one commit, opened read-only. It borrows installed packages from a *
 
 <img src="https://raw.githubusercontent.com/selenehyun/shared-tsserver/main/docs/images/overview.svg" width="560" alt="Clients connect to one daemon per user. Inside it, the views of commit A and commit B each have their own types and use one parse cache. Source files come from Git objects, and installed packages come from the donor checkout chosen by each view.">
 
+https://github.com/user-attachments/assets/fdc6cba1-218a-437f-b5e3-7df44be8c60a
+
 **Why it exists.** Reviewing code means asking about types in commits you have not checked out. A language server usually works on a checkout. To compare commits, you would switch that checkout back and forth or keep one for each, and parse mostly identical files every time.
 
 **How it works.** A client opens a view for each commit it asks about. All views live in one process, so a file with the same path and content in two commits is parsed once and used by both. Each view still works out its own types. [Architecture](https://github.com/selenehyun/shared-tsserver/blob/main/docs/architecture.md) follows a request from start to finish.
